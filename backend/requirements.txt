@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+beautifulsoup4
+requests
+feedparser
+pandas
+yfinance
+riskfolio-lib
+numpy
+scipy
