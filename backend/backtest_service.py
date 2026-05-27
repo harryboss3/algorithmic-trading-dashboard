@@ -97,8 +97,7 @@ ASSET_REGISTRY = {
     'CSCO': {'ticker': 'CSCO', 'name': 'Cisco Systems', 'sector': 'Networking', 'color': '#2874A6'},
     'BMY': {'ticker': 'BMY', 'name': 'Bristol-Myers Squibb', 'sector': 'Pharmaceuticals', 'color': '#7D3C98'},
     'PFE': {'ticker': 'PFE', 'name': 'Pfizer', 'sector': 'Pharmaceuticals', 'color': '#884EA0'},
-    'WBA': {'ticker': 'WBA', 'name': 'Walgreens Boots Alliance', 'sector': 'Retail Pharmacy', 'color': '#C0392B'},
-    'PARA': {'ticker': 'PARA', 'name': 'Paramount Global', 'sector': 'Media', 'color': '#1F618D'},
+
     'VFC': {'ticker': 'VFC', 'name': 'VF Corporation', 'sector': 'Apparel', 'color': '#566573'},
     'KHC': {'ticker': 'KHC', 'name': 'Kraft Heinz', 'sector': 'Consumer Staples', 'color': '#AF601A'},
     # 'MMM': {'ticker': 'MMM', 'name': '3M Company', 'sector': 'Industrial', 'color': '#7F8C8D'},
@@ -163,7 +162,7 @@ ASSET_REGISTRY = {
 
 
     # # DEAD ASSETS
-    # 'ENRNQ': {'ticker': 'ENRNQ', 'name': 'Enron Corporation', 'sector': 'Energy / Fraud', 'died_year': 2001, 'color': '#A93226'},
+    'ENRNQ': {'ticker': 'ENRNQ', 'name': 'Enron Corporation', 'sector': 'Energy / Fraud', 'died_year': 2001, 'color': '#A93226'},
     'LEHMQ': {'ticker': 'LEHMQ', 'name': 'Lehman Brothers Holdings', 'sector': 'Investment Banking', 'died_year': 2008, 'color': '#5D6D7E'},
     'WCOM': {'ticker': 'WCOM', 'name': 'WorldCom', 'sector': 'Telecommunications', 'died_year': 2002, 'color': '#2471A3'},
     'MOTORS': {'ticker': 'MOTORS', 'name': 'General Motors (pre-bankruptcy)', 'sector': 'Automotive', 'died_year': 2009, 'color': '#566573'},
@@ -187,8 +186,10 @@ ASSET_REGISTRY = {
 
 
 import stress_test_assets as sta
-ASSET_REGISTRY = sta.no_crypto_assets
+ASSET_REGISTRY = sta.realistic_thai_assets
 ASSET_REGISTRY['GLD'] = {'ticker': 'GLD', 'name': 'Gold Trust ETF (GLD)', 'sector': 'Commodities', 'color': '#F59E0B'}
+# ASSET_REGISTRY['SPY'] = {'ticker': 'SPY', 'name': 'S&P 500 ETF (SPY)', 'sector': 'Index', 'color': '#10B981'}
+
 
 SYMBOLS = {k: v['ticker'] for k, v in ASSET_REGISTRY.items()}
 
@@ -304,6 +305,9 @@ def get_backtest_data(start_date: str = None, end_date: str = None, rm: str = 'S
     # Because crypto trades 365 days a year, we calculate step as a float
     step = total_backtest_days / num_periods
     
+    previous_top10_mom = set()
+    previous_top10_sort = set()
+    
     for i in range(num_periods):
         start_idx = int(i * step)
         end_idx = int(min((i + 1) * step, total_backtest_days))
@@ -344,6 +348,8 @@ def get_backtest_data(start_date: str = None, end_date: str = None, rm: str = 'S
             'target_weights_p1': {},
             'target_weights_p2': {},
             'target_weights_p1_p2': {},
+            'target_weights_p1_hyst_mom': {},
+            'target_weights_p1_hyst_sort': {},
             'usd_thb_rate_start': float(rate_start),
             'usd_thb_rate_mid': float(rate_mid)
         }
@@ -409,6 +415,28 @@ def get_backtest_data(start_date: str = None, end_date: str = None, rm: str = 'S
             except:
                 momentums[ui_sym] = -999.0
                 
+        # Calculate 6-month Sortino for all assets
+        sortinos = {}
+        mom_returns = returns_df.iloc[start_mom_idx:full_idx]
+        for ui_sym, yf_sym in SYMBOLS.items():
+            try:
+                if yf_sym in mom_returns.columns:
+                    asset_ret = mom_returns[yf_sym].dropna()
+                    if len(asset_ret) > 30:
+                        mean_ret = asset_ret.mean() * 252
+                        downside_ret = asset_ret[asset_ret < 0]
+                        if len(downside_ret) > 0:
+                            downside_std = downside_ret.std() * (252 ** 0.5)
+                            sortinos[ui_sym] = mean_ret / downside_std if downside_std > 0 else 999.0
+                        else:
+                            sortinos[ui_sym] = 999.0
+                    else:
+                        sortinos[ui_sym] = -999.0
+                else:
+                    sortinos[ui_sym] = -999.0
+            except:
+                sortinos[ui_sym] = -999.0
+                
         # Calculate BIL (Risk Free) momentum
         try:
             curr_bil = float(current_prices.get('BIL', 0))
@@ -423,10 +451,32 @@ def get_backtest_data(start_date: str = None, end_date: str = None, rm: str = 'S
         # 1. Base Approved (Price > 200 SMA)
         base_approved = [sym for sym in SYMBOLS.keys() if period_data['target_weights_trading'][sym] > 0]
         
-        # 2. Top N Approved (Sort by momentum)
         approved_momentums = {sym: momentums[sym] for sym in base_approved}
         sorted_approved = sorted(approved_momentums.keys(), key=lambda k: approved_momentums[k], reverse=True)
         top_n_approved = sorted_approved[:TOP_N]
+        
+        # 2b. Hysteresis Momentum
+        approved_momentums_hyst = {}
+        for sym in base_approved:
+            score = momentums[sym]
+            if sym in previous_top10_mom:
+                score = score * 1.15 if score > 0 else score * 0.85
+            approved_momentums_hyst[sym] = score
+        sorted_approved_hyst_mom = sorted(approved_momentums_hyst.keys(), key=lambda k: approved_momentums_hyst[k], reverse=True)
+        top_n_approved_hyst_mom = sorted_approved_hyst_mom[:TOP_N]
+        previous_top10_mom = set(top_n_approved_hyst_mom)
+
+        # 2c. Hysteresis Sortino
+        approved_sortinos_hyst = {}
+        for sym in base_approved:
+            score = sortinos.get(sym, -999.0)
+            if sym in previous_top10_sort:
+                score = score * 1.15 if score > 0 else score * 0.85
+            approved_sortinos_hyst[sym] = score
+        sorted_approved_hyst_sort = sorted(approved_sortinos_hyst.keys(), key=lambda k: approved_sortinos_hyst[k], reverse=True)
+        top_n_approved_hyst_sort = sorted_approved_hyst_sort[:TOP_N]
+        previous_top10_sort = set(top_n_approved_hyst_sort)
+
         
         # 3. Canary Condition: Does the BEST performing approved asset beat BIL?
         canary_dead = False
@@ -459,6 +509,46 @@ def get_backtest_data(start_date: str = None, end_date: str = None, rm: str = 'S
                 print(f"Top N Optimization failed for period {i+1}: {e}")
                 for ui_sym in top_n_approved:
                     period_data['target_weights_p1'][ui_sym] = 1.0 / len(top_n_approved)
+
+        # 4b. Optimization for Hysteresis Momentum
+        period_data['target_weights_p1_hyst_mom'] = {sym: 0.0 for sym in SYMBOLS.keys()}
+        if len(top_n_approved_hyst_mom) > 0:
+            top_n_yf = [SYMBOLS[sym] for sym in top_n_approved_hyst_mom]
+            try:
+                top_returns = training_returns[top_n_yf].dropna(axis=1)
+                if len(top_returns.columns) > 0:
+                    port_top = rp.Portfolio(returns=top_returns)
+                    port_top.assets_stats(method_mu='hist', method_cov='ledoit')
+                    w_top = port_top.optimization(model='Classic', rm=valid_rm, obj='Sharpe', rf=0.025/252, l=0)
+                    for ui_sym in top_n_approved_hyst_mom:
+                        yf_sym = SYMBOLS[ui_sym]
+                        if w_top is not None and yf_sym in w_top.index:
+                            period_data['target_weights_p1_hyst_mom'][ui_sym] = float(w_top.loc[yf_sym, 'weights'])
+                else:
+                    raise Exception("No valid returns")
+            except Exception:
+                for ui_sym in top_n_approved_hyst_mom:
+                    period_data['target_weights_p1_hyst_mom'][ui_sym] = 1.0 / len(top_n_approved_hyst_mom)
+
+        # 4c. Optimization for Hysteresis Sortino
+        period_data['target_weights_p1_hyst_sort'] = {sym: 0.0 for sym in SYMBOLS.keys()}
+        if len(top_n_approved_hyst_sort) > 0:
+            top_n_yf = [SYMBOLS[sym] for sym in top_n_approved_hyst_sort]
+            try:
+                top_returns = training_returns[top_n_yf].dropna(axis=1)
+                if len(top_returns.columns) > 0:
+                    port_top = rp.Portfolio(returns=top_returns)
+                    port_top.assets_stats(method_mu='hist', method_cov='ledoit')
+                    w_top = port_top.optimization(model='Classic', rm=valid_rm, obj='Sharpe', rf=0.025/252, l=0)
+                    for ui_sym in top_n_approved_hyst_sort:
+                        yf_sym = SYMBOLS[ui_sym]
+                        if w_top is not None and yf_sym in w_top.index:
+                            period_data['target_weights_p1_hyst_sort'][ui_sym] = float(w_top.loc[yf_sym, 'weights'])
+                else:
+                    raise Exception("No valid returns")
+            except Exception:
+                for ui_sym in top_n_approved_hyst_sort:
+                    period_data['target_weights_p1_hyst_sort'][ui_sym] = 1.0 / len(top_n_approved_hyst_sort)
                     
         # 5. Generate P2 and P1_P2 Weights
         period_data['target_weights_p2'] = {sym: 0.0 for sym in SYMBOLS.keys()}
@@ -499,7 +589,7 @@ def get_backtest_data(start_date: str = None, end_date: str = None, rm: str = 'S
         
     return periods
 
-def get_live_weights(rm: str = 'SLPM'):
+def get_live_weights(rm: str = 'SLPM', strat: str = 'Base'):
     # Fetch exact trailing 2 years to today for training
     end_dt = datetime.today()
     start_dt = end_dt - relativedelta(years=2)
@@ -552,27 +642,180 @@ def get_live_weights(rm: str = 'SLPM'):
     else:
         usd_thb_rate = float(rate)
         
-    # Run Riskfolio optimization
-    target_weights = {}
+    # 1. Base Target Weights
+    base_target_weights = {}
+    valid_rm = rm if rm in SUPPORTED_RMS else 'SLPM'
     try:
         port = rp.Portfolio(returns=training_returns)
         port.assets_stats(method_mu='hist', method_cov='ledoit')
-        valid_rm = rm if rm in SUPPORTED_RMS else 'SLPM'
         w = port.optimization(model='Classic', rm=valid_rm, obj='Sharpe', rf=0.025/252, l=0)
         
         for ui_sym, yf_sym in SYMBOLS.items():
             if w is not None and yf_sym in w.index:
-                target_weights[ui_sym] = float(w.loc[yf_sym, 'weights'])
+                base_target_weights[ui_sym] = float(w.loc[yf_sym, 'weights'])
             else:
-                target_weights[ui_sym] = 0.0
+                base_target_weights[ui_sym] = 0.0
     except Exception as e:
         print(f"Live Optimization failed: {e}")
         for ui_sym in SYMBOLS.keys():
-            target_weights[ui_sym] = 1.0 / len(SYMBOLS)
+            base_target_weights[ui_sym] = 1.0 / len(SYMBOLS)
+            
+    # Calculate 200 SMA
+    sma_200 = closes.iloc[-200:].mean() if len(closes) >= 200 else closes.mean()
+    
+    # Calculate 6-month Momentum
+    momentum_window = 126
+    start_mom_idx = max(0, len(closes) - momentum_window - 1)
+    current_prices = closes.iloc[-1]
+    past_prices = closes.iloc[start_mom_idx]
+    
+    momentums = {}
+    for ui_sym, yf_sym in SYMBOLS.items():
+        try:
+            curr_p = float(current_prices.get(yf_sym, 0))
+            past_p = float(past_prices.get(yf_sym, 0))
+            if past_p > 0 and curr_p > 0:
+                momentums[ui_sym] = (curr_p / past_p) - 1
+            else:
+                momentums[ui_sym] = -999.0
+        except:
+            momentums[ui_sym] = -999.0
+            
+    # Calculate BIL Mom
+    try:
+        curr_bil = float(current_prices.get('BIL', 0))
+        past_bil = float(past_prices.get('BIL', 0))
+        bil_mom = (curr_bil / past_bil) - 1 if (past_bil > 0 and curr_bil > 0) else 0.02
+    except:
+        bil_mom = 0.02
+
+    # Calculate 6-month Sortino
+    sortinos = {}
+    mom_returns = returns_df.iloc[start_mom_idx:]
+    for ui_sym, yf_sym in SYMBOLS.items():
+        try:
+            if yf_sym in mom_returns.columns:
+                asset_ret = mom_returns[yf_sym].dropna()
+                if len(asset_ret) > 30:
+                    mean_ret = asset_ret.mean() * 252
+                    downside_ret = asset_ret[asset_ret < 0]
+                    if len(downside_ret) > 0:
+                        downside_std = downside_ret.std() * (252 ** 0.5)
+                        sortinos[ui_sym] = mean_ret / downside_std if downside_std > 0 else 999.0
+                    else:
+                        sortinos[ui_sym] = 999.0
+                else:
+                    sortinos[ui_sym] = -999.0
+            else:
+                sortinos[ui_sym] = -999.0
+        except:
+            sortinos[ui_sym] = -999.0
+
+    target_weights_trading = {}
+    for ui_sym, yf_sym in SYMBOLS.items():
+        base_w = base_target_weights[ui_sym]
+        curr_p = closes.iloc[-1].get(yf_sym)
+        avg_200 = sma_200.get(yf_sym)
+        if pd.isna(curr_p) or pd.isna(avg_200):
+            target_weights_trading[ui_sym] = 0.0
+        elif curr_p > avg_200:
+            target_weights_trading[ui_sym] = base_w
+        else:
+            target_weights_trading[ui_sym] = 0.0
+            
+    base_approved = [sym for sym in SYMBOLS.keys() if target_weights_trading[sym] > 0]
+    approved_momentums = {sym: momentums[sym] for sym in base_approved}
+    sorted_approved = sorted(approved_momentums.keys(), key=lambda k: approved_momentums[k], reverse=True)
+    top_n_approved = sorted_approved[:10]
+    
+    canary_dead = len(sorted_approved) == 0 or approved_momentums[sorted_approved[0]] < bil_mom
+    
+    target_weights_p1 = {sym: 0.0 for sym in SYMBOLS.keys()}
+    if len(top_n_approved) > 0:
+        top_n_yf = [SYMBOLS[sym] for sym in top_n_approved]
+        try:
+            top_returns = training_returns[top_n_yf].dropna(axis=1)
+            port_top = rp.Portfolio(returns=top_returns)
+            port_top.assets_stats(method_mu='hist', method_cov='ledoit')
+            w_top = port_top.optimization(model='Classic', rm=valid_rm, obj='Sharpe', rf=0.025/252, l=0)
+            for ui_sym in top_n_approved:
+                yf_sym = SYMBOLS[ui_sym]
+                if w_top is not None and yf_sym in w_top.index:
+                    target_weights_p1[ui_sym] = float(w_top.loc[yf_sym, 'weights'])
+        except:
+            for ui_sym in top_n_approved:
+                target_weights_p1[ui_sym] = 1.0 / len(top_n_approved)
+                
+    # For Hysteresis we just use normal momentum/sortino for the live spot calculation as we lack true history
+    target_weights_p1_hyst_mom = dict(target_weights_p1)
+    
+    # Hysteresis Sortino equivalent
+    approved_sortinos = {sym: sortinos.get(sym, -999.0) for sym in base_approved}
+    sorted_approved_sort = sorted(approved_sortinos.keys(), key=lambda k: approved_sortinos[k], reverse=True)
+    top_n_approved_sort = sorted_approved_sort[:10]
+    
+    target_weights_p1_hyst_sort = {sym: 0.0 for sym in SYMBOLS.keys()}
+    if len(top_n_approved_sort) > 0:
+        top_n_yf = [SYMBOLS[sym] for sym in top_n_approved_sort]
+        try:
+            top_returns = training_returns[top_n_yf].dropna(axis=1)
+            port_top = rp.Portfolio(returns=top_returns)
+            port_top.assets_stats(method_mu='hist', method_cov='ledoit')
+            w_top = port_top.optimization(model='Classic', rm=valid_rm, obj='Sharpe', rf=0.025/252, l=0)
+            for ui_sym in top_n_approved_sort:
+                yf_sym = SYMBOLS[ui_sym]
+                if w_top is not None and yf_sym in w_top.index:
+                    target_weights_p1_hyst_sort[ui_sym] = float(w_top.loc[yf_sym, 'weights'])
+        except:
+            for ui_sym in top_n_approved_sort:
+                target_weights_p1_hyst_sort[ui_sym] = 1.0 / len(top_n_approved_sort)
+
+    target_weights_p2 = {sym: 0.0 for sym in SYMBOLS.keys()}
+    target_weights_p1_p2 = {sym: 0.0 for sym in SYMBOLS.keys()}
+    
+    if canary_dead:
+        target_weights_p2['GLD'] = 1.0
+        target_weights_p1_p2['GLD'] = 1.0
+    else:
+        target_weights_p2 = dict(target_weights_trading)
+        target_weights_p1_p2 = dict(target_weights_p1)
+
+    def apply_gold_fallback(weights):
+        gold_w = dict(weights)
+        s = sum(gold_w.values())
+        if s < 1.0:
+            gold_w['GLD'] = gold_w.get('GLD', 0.0) + (1.0 - s)
+        return gold_w
+
+    target_weights_p1_gold = apply_gold_fallback(target_weights_p1)
+    target_weights_p1_gold_hyst_mom = apply_gold_fallback(target_weights_p1_hyst_mom)
+    target_weights_p1_gold_hyst_sort = apply_gold_fallback(target_weights_p1_hyst_sort)
+
+    # Select final weights based on strat
+    if strat == 'Trading':
+        final_weights = target_weights_trading
+    elif strat == 'P1':
+        final_weights = target_weights_p1
+    elif strat in ('P1Gold', 'P1GoldPR'):
+        final_weights = target_weights_p1_gold
+    elif strat == 'P1_Hyst_Mom':
+        final_weights = target_weights_p1_hyst_mom
+    elif strat in ('P1Gold_Hyst_Mom', 'P1GoldPR_Hyst_Mom'):
+        final_weights = target_weights_p1_gold_hyst_mom
+    elif strat == 'P1_Hyst_Sort':
+        final_weights = target_weights_p1_hyst_sort
+    elif strat in ('P1Gold_Hyst_Sort', 'P1GoldPR_Hyst_Sort'):
+        final_weights = target_weights_p1_gold_hyst_sort
+    elif strat == 'P2':
+        final_weights = target_weights_p2
+    elif strat == 'P1_P2':
+        final_weights = target_weights_p1_p2
+    else:
+        final_weights = base_target_weights
             
     return {
         "prices": latest_prices,
-        "target_weights": target_weights,
+        "target_weights": final_weights,
         "date": closes.index[-1].strftime("%Y-%m-%d"),
         "usd_thb_rate": usd_thb_rate
     }

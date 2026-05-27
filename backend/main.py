@@ -50,8 +50,8 @@ def backtest_data(start: str = None, end: str = None, rm: str = 'SLPM'):
     return {"data": data}
 
 @app.get("/api/live-rebalance")
-def live_rebalance(rm: str = 'SLPM'):
-    data = get_live_weights(rm=rm)
+def live_rebalance(rm: str = 'SLPM', strat: str = 'Base'):
+    data = get_live_weights(rm=rm, strat=strat)
     return {"data": data}
 
 @app.get("/api/assets-config")
